@@ -1,0 +1,45 @@
+# 数据集和下载文件（在服务器上单独准备）
+/data/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# 模型权重、训练断点和 TensorBoard 日志
+/checkpoints/
+/runs/
+*.pth
+*.pt
+*.ckpt
+events.out.tfevents.*
+
+# 生成的预测结果和临时文件
+ans_ours.csv
+/tmp/
+*.log
+*.tmp
+
+# Python 缓存、测试缓存和虚拟环境
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+/.venv/
+/venv/
+/env/
+
+# 本机编辑器配置和系统文件
+/.vscode/
+/.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# 本地环境变量（可提交不含密码的示例文件）
+.env
+.env.*
+!.env.example
