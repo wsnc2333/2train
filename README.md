@@ -104,6 +104,25 @@ python script/analyze.py --checkpoint checkpoints/你的运行目录/best_model.
 单次分析只有一个标量点，不形成训练曲线。预测分数不等同于经过校准的正确概率。
 这里的 `predictions.csv` 是验证集分析文件，不是任务点 6 的测试集 `ans_ours.csv`。
 
+## 测试集准确率
+
+模型确定后，在项目根目录运行（服务器现有运行目录示例）：
+
+```bash
+python script/test.py --checkpoint checkpoints/resnet18_20261204_151233_251195/best_model.pth
+```
+
+`test.py` 固定评估 `data/food11/evaluation`，复用分析脚本的固定预处理与
+指标计算。文件名中的 0–10 类别编号是真实标签，只参与指标计算，不输入模型。
+当前版本数据应有 3347 张测试图片。缺少标签的其他测试集不能直接用此脚本算准确率。
+支持 `--device cpu`、`--batch-size 32`、`--num-workers 0`，以及完整断点文件。
+
+终端显示测试损失、准确率和各类别指标；报告保存到 `reports/evaluation_.../`，
+文件种类与验证分析一致。TensorBoard 运行目录以 `analysis_evaluation_` 开头，
+指标使用 `Test/accuracy` 等标签，避免与验证结果混淆。原有 `analyze.py` 仍评估验证集。
+调参依据验证集，测试结果用于最终报告；测试预测明细为报告中的 `predictions.csv`，
+此入口不生成提交格式尚未确认的 `ans_ours.csv`。
+
 ## 官方参考
 
 - [PyTorch 安装命令](https://pytorch.org/get-started/previous-versions/)

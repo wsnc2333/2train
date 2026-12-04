@@ -41,7 +41,7 @@ def classification_metrics(matrix):
     return precision, recall, f1, support, normalized
 
 
-def confusion_figure(matrix, normalized=False):
+def confusion_figure(matrix, normalized=False, phase="Validation"):
     fig, ax = plt.subplots(figsize=(11, 10))
     image = ax.imshow(matrix, cmap="Blues", vmin=0, vmax=1 if normalized else None)
     fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
@@ -50,7 +50,7 @@ def confusion_figure(matrix, normalized=False):
     ax.set_yticks(range(11), names)
     ax.set_xlabel("Predicted class")
     ax.set_ylabel("True class")
-    ax.set_title("Validation confusion matrix" + (" (row normalized)" if normalized else " (counts)"))
+    ax.set_title(f"{phase} confusion matrix" + (" (row normalized)" if normalized else " (counts)"))
     cutoff = float(matrix.max()) / 2
     for row in range(11):
         for col in range(11):
@@ -91,8 +91,11 @@ def write_csv(path, fields, rows):
         writer.writerows(rows)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(split="validation"):
+    if split not in ("validation", "evaluation"):
+        raise ValueError("只支持 validation 或 evaluation")
+    phase = "Test" if split == "evaluation" else "Validation"
+    parser = argparse.ArgumentParser(description=f"Food-11 {phase}：准确率、损失、混淆矩阵和错例")
     parser.add_argument("--checkpoint", type=Path, required=True,
                         help="best_model.pth 或 last_checkpoint.pth，推荐最佳权重")
     parser.add_argument("--batch-size", type=int, default=32)
@@ -111,9 +114,11 @@ def main():
 
     # 复用项目的数据集与固定验证预处理。construct 当前会同时检查训练目录。
     if __package__:
-        from .construct import val_dataset, val_transform, normalization
+        from .construct import FoodImageDataset, data_root, val_transform, normalization
     else:
-        from construct import val_dataset, val_transform, normalization
+        from construct import FoodImageDataset, data_root, val_transform, normalization
+    # 测试标签从 evaluation 的文件名读取，仅用于计算指标，不作为模型输入。
+    dataset = FoodImageDataset(data_root / split, transform=val_transform)
     saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     if "model_state_dict" in saved:
         state, config = saved["model_state_dict"], saved["config"]
@@ -130,12 +135,12 @@ def main():
     model = FoodResNet18(num_classes=11, dropout=config.get("dropout", 0.2))
     model.load_state_dict(state)
     model.to(device).eval()  # 关闭 Dropout，并使用 BatchNorm 的运行统计量。
-    loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False,
+    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False,
                         num_workers=args.num_workers, pin_memory=device.type == "cuda")
     matrix = np.zeros((11, 11), dtype=np.int64)
     rows = []
     loss_sum = 0.0
-    print(f"Checkpoint: {checkpoint_path}\nDevice: {device}\nValidation samples: {len(val_dataset)}", flush=True)
+    print(f"Checkpoint: {checkpoint_path}\nDevice: {device}\n{phase} samples: {len(dataset)}", flush=True)
     with torch.inference_mode():
         for batch_index, (images, labels) in enumerate(loader, start=1):
             images = images.to(device, non_blocking=True)
@@ -148,23 +153,23 @@ def main():
             start = len(rows)
             for offset, (label, predicted, score) in enumerate(zip(labels.tolist(), predictions.cpu().tolist(), confidence.cpu().tolist())):
                 matrix[label, predicted] += 1
-                rows.append({"filename": Path(val_dataset.image_paths[start + offset]).name,
+                rows.append({"filename": Path(dataset.image_paths[start + offset]).name,
                              "true_label": label, "predicted_label": predicted,
                              "confidence": score, "correct": label == predicted})
             if batch_index % 25 == 0 or batch_index == len(loader):
-                print(f"Validation: {batch_index}/{len(loader)} batches", flush=True)
+                print(f"{phase}: {batch_index}/{len(loader)} batches", flush=True)
 
     precision, recall, f1, support, normalized = classification_metrics(matrix)
     accuracy = float(matrix.trace() / matrix.sum())
     # 每次分析独立输出，避免覆盖历史结果或混入训练曲线。
-    name = f"{checkpoint_path.parent.name}_{checkpoint_path.stem}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+    name = f"{split}_{checkpoint_path.parent.name}_{checkpoint_path.stem}_{datetime.now():%Y%m%d_%H%M%S_%f}"
     report_dir = PROJECT_ROOT / "reports" / name
     log_dir = PROJECT_ROOT / "runs" / f"analysis_{name}"
     report_dir.mkdir(parents=True)
     per_class = [{"class_id": i, "class_name": name, "support": int(support[i]),
                   "precision": float(precision[i]), "recall": float(recall[i]), "f1": float(f1[i])}
                  for i, name in enumerate(CLASS_NAMES)]
-    metrics = {"checkpoint": str(checkpoint_path), "split": "validation", "samples": len(rows),
+    metrics = {"checkpoint": str(checkpoint_path), "split": split, "samples": len(rows),
                "loss": loss_sum / len(rows), "accuracy": accuracy,
                "macro_f1": float(f1.mean()), "weighted_f1": float(np.average(f1, weights=support)),
                "class_names": CLASS_NAMES, "per_class": per_class,
@@ -182,23 +187,23 @@ def main():
         writer.writerows([[i] + matrix[i].tolist() for i in range(11)])
     with SummaryWriter(str(log_dir)) as writer:
         for key in ("accuracy", "loss", "macro_f1", "weighted_f1"):
-            writer.add_scalar(f"Validation/{key}", metrics[key], 0)
+            writer.add_scalar(f"{phase}/{key}", metrics[key], 0)
         writer.add_text("Analysis/checkpoint", str(checkpoint_path), 0)
         for row in per_class:
             writer.add_scalar(f"Recall/{row['class_id']}_{row['class_name']}", row["recall"], 0)
         for filename, values, is_normalized in [
             ("confusion_matrix", matrix, False), ("confusion_matrix_normalized", normalized, True),
         ]:
-            fig = confusion_figure(values, is_normalized)
+            fig = confusion_figure(values, is_normalized, phase)
             fig.savefig(report_dir / f"{filename}.png", dpi=160)
-            writer.add_figure(f"Validation/{filename}", fig, 0)
+            writer.add_figure(f"{phase}/{filename}", fig, 0)
             plt.close(fig)
-        fig = mistakes_figure(mistakes, Path(val_dataset.root_dir), val_transform, normalization)
+        fig = mistakes_figure(mistakes, Path(dataset.root_dir), val_transform, normalization)
         if fig is not None:
             fig.savefig(report_dir / "mistakes.png", dpi=140)
-            writer.add_figure("Validation/mistakes", fig, 0)
+            writer.add_figure(f"{phase}/mistakes", fig, 0)
             plt.close(fig)
-    print(f"\nValidation loss: {metrics['loss']:.4f} | Accuracy: {accuracy:.2%} | Macro F1: {metrics['macro_f1']:.4f}")
+    print(f"\n{phase} loss: {metrics['loss']:.4f} | Accuracy: {accuracy:.2%} | Macro F1: {metrics['macro_f1']:.4f}")
     for row in per_class:
         print(f"{row['class_id']:2d} {row['class_name']:16s} support={row['support']:4d} "
               f"precision={row['precision']:.2%} recall={row['recall']:.2%} F1={row['f1']:.4f}")
