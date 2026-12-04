@@ -1,0 +1,6 @@
+# torch / torchvision 由 setup_ubuntu.sh 按显卡环境单独安装。
+numpy>=1.26,<3
+Pillow>=10,<13
+matplotlib>=3.8,<4
+tensorboard>=2.18,<3
+kagglehub>=0.3.13,<2

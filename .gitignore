@@ -10,6 +10,7 @@
 # 模型权重、训练断点和 TensorBoard 日志
 /checkpoints/
 /runs/
+/reports/
 *.pth
 *.pt
 *.ckpt

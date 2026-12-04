@@ -1,0 +1,209 @@
+"""验证集分析：准确率、混淆矩阵、分类指标、错例及 TensorBoard。"""
+import argparse
+import csv
+from datetime import datetime
+import json
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")  # Ubuntu 无桌面环境也能保存图片。
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+from torchvision.io import decode_image
+
+if __package__:
+    from .model import FoodResNet18
+else:
+    from model import FoodResNet18
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CLASS_NAMES = [
+    "Bread", "Dairy product", "Dessert", "Egg", "Fried food", "Meat",
+    "Noodles/Pasta", "Rice", "Seafood", "Soup", "Vegetable/Fruit",
+]
+
+
+def classification_metrics(matrix):
+    """矩阵行是真实类别，列是预测类别；不依赖额外的 sklearn 包。"""
+    matrix = np.asarray(matrix)
+    support = matrix.sum(axis=1)
+    predicted = matrix.sum(axis=0)
+    correct = matrix.diagonal()
+    precision = np.divide(correct, predicted, out=np.zeros(len(matrix)), where=predicted != 0)
+    recall = np.divide(correct, support, out=np.zeros(len(matrix)), where=support != 0)
+    f1 = np.divide(2 * precision * recall, precision + recall,
+                   out=np.zeros(len(matrix)), where=(precision + recall) != 0)
+    normalized = np.divide(matrix, support[:, None], out=np.zeros(matrix.shape),
+                           where=support[:, None] != 0)
+    return precision, recall, f1, support, normalized
+
+
+def confusion_figure(matrix, normalized=False):
+    fig, ax = plt.subplots(figsize=(11, 10))
+    image = ax.imshow(matrix, cmap="Blues", vmin=0, vmax=1 if normalized else None)
+    fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+    names = [f"{i}: {name}" for i, name in enumerate(CLASS_NAMES)]
+    ax.set_xticks(range(11), names, rotation=45, ha="right")
+    ax.set_yticks(range(11), names)
+    ax.set_xlabel("Predicted class")
+    ax.set_ylabel("True class")
+    ax.set_title("Validation confusion matrix" + (" (row normalized)" if normalized else " (counts)"))
+    cutoff = float(matrix.max()) / 2
+    for row in range(11):
+        for col in range(11):
+            value = matrix[row, col]
+            text = f"{value:.0%}" if normalized else str(int(value))
+            ax.text(col, row, text, ha="center", va="center", fontsize=8,
+                    color="white" if value > cutoff else "black")
+    fig.tight_layout()
+    return fig
+
+
+def mistakes_figure(mistakes, root, transform, normalization, limit=16):
+    # 展示模型实际看到的中心裁剪图，便于发现预处理丢失主体的问题。
+    chosen = sorted(mistakes, key=lambda row: row["confidence"], reverse=True)[:limit]
+    if not chosen:
+        return None
+    fig, axes = plt.subplots((len(chosen) + 3) // 4, 4,
+                             figsize=(16, 4 * ((len(chosen) + 3) // 4)), squeeze=False)
+    mean = torch.tensor(normalization.mean)[:, None, None]
+    std = torch.tensor(normalization.std)[:, None, None]
+    for ax in axes.flat:
+        ax.axis("off")
+    for ax, row in zip(axes.flat, chosen):
+        picture = transform(decode_image(str(root / row["filename"]), mode="RGB"))
+        picture = (picture * std + mean).clamp(0, 1).permute(1, 2, 0).numpy()
+        ax.imshow(picture)
+        ax.set_title(f"{row['filename']}\nTrue: {CLASS_NAMES[row['true_label']]}\n"
+                     f"Pred: {CLASS_NAMES[row['predicted_label']]} ({row['confidence']:.1%})", fontsize=9)
+    fig.suptitle("Highest-confidence mistakes (actual model inputs)")
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    return fig
+
+
+def write_csv(path, fields, rows):
+    with path.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, required=True,
+                        help="best_model.pth 或 last_checkpoint.pth，推荐最佳权重")
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    args = parser.parse_args()
+    if args.batch_size < 1 or args.num_workers < 0:
+        parser.error("batch-size 必须大于 0，num-workers 不能小于 0")
+    checkpoint_path = args.checkpoint.expanduser().resolve()
+    if not checkpoint_path.is_file():
+        parser.error(f"找不到模型：{checkpoint_path}")
+    device = torch.device("cuda" if args.device == "auto" and torch.cuda.is_available()
+                          else "cpu" if args.device == "auto" else args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA 不可用，请检查环境或指定 --device cpu")
+
+    # 复用项目的数据集与固定验证预处理。construct 当前会同时检查训练目录。
+    if __package__:
+        from .construct import val_dataset, val_transform, normalization
+    else:
+        from construct import val_dataset, val_transform, normalization
+    saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if "model_state_dict" in saved:
+        state, config = saved["model_state_dict"], saved["config"]
+    else:
+        state = saved
+        config_path = checkpoint_path.parent / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+    if config.get("num_classes", 11) != 11:
+        parser.error("本分析脚本只适用于 Food-11 的 11 类模型")
+    if config.get("val_transform") and config["val_transform"] != repr(val_transform):
+        parser.error("当前验证预处理与训练记录不一致，请恢复该模型训练时的 IMAGE_SIZE / Normalize 等设置")
+    if not config.get("val_transform"):
+        print("提示：缺少训练时的验证预处理记录，使用当前 construct.py 的 val_transform。", flush=True)
+    model = FoodResNet18(num_classes=11, dropout=config.get("dropout", 0.2))
+    model.load_state_dict(state)
+    model.to(device).eval()  # 关闭 Dropout，并使用 BatchNorm 的运行统计量。
+    loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False,
+                        num_workers=args.num_workers, pin_memory=device.type == "cuda")
+    matrix = np.zeros((11, 11), dtype=np.int64)
+    rows = []
+    loss_sum = 0.0
+    print(f"Checkpoint: {checkpoint_path}\nDevice: {device}\nValidation samples: {len(val_dataset)}", flush=True)
+    with torch.inference_mode():
+        for batch_index, (images, labels) in enumerate(loader, start=1):
+            images = images.to(device, non_blocking=True)
+            targets = labels.to(device, non_blocking=True)
+            outputs = model(images)
+            if not torch.isfinite(outputs).all().item():
+                raise RuntimeError("模型输出存在 NaN/Inf，停止生成报告")
+            loss_sum += torch.nn.functional.cross_entropy(outputs, targets, reduction="sum").item()
+            confidence, predictions = outputs.softmax(dim=1).max(dim=1)
+            start = len(rows)
+            for offset, (label, predicted, score) in enumerate(zip(labels.tolist(), predictions.cpu().tolist(), confidence.cpu().tolist())):
+                matrix[label, predicted] += 1
+                rows.append({"filename": Path(val_dataset.image_paths[start + offset]).name,
+                             "true_label": label, "predicted_label": predicted,
+                             "confidence": score, "correct": label == predicted})
+            if batch_index % 25 == 0 or batch_index == len(loader):
+                print(f"Validation: {batch_index}/{len(loader)} batches", flush=True)
+
+    precision, recall, f1, support, normalized = classification_metrics(matrix)
+    accuracy = float(matrix.trace() / matrix.sum())
+    # 每次分析独立输出，避免覆盖历史结果或混入训练曲线。
+    name = f"{checkpoint_path.parent.name}_{checkpoint_path.stem}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+    report_dir = PROJECT_ROOT / "reports" / name
+    log_dir = PROJECT_ROOT / "runs" / f"analysis_{name}"
+    report_dir.mkdir(parents=True)
+    per_class = [{"class_id": i, "class_name": name, "support": int(support[i]),
+                  "precision": float(precision[i]), "recall": float(recall[i]), "f1": float(f1[i])}
+                 for i, name in enumerate(CLASS_NAMES)]
+    metrics = {"checkpoint": str(checkpoint_path), "split": "validation", "samples": len(rows),
+               "loss": loss_sum / len(rows), "accuracy": accuracy,
+               "macro_f1": float(f1.mean()), "weighted_f1": float(np.average(f1, weights=support)),
+               "class_names": CLASS_NAMES, "per_class": per_class,
+               "val_transform": repr(val_transform), "torch_version": str(torch.__version__),
+               "zero_division": 0, "device": str(device)}
+    (report_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
+    fields = ["filename", "true_label", "predicted_label", "confidence", "correct"]
+    write_csv(report_dir / "predictions.csv", fields, rows)
+    mistakes = sorted([row for row in rows if not row["correct"]], key=lambda row: row["confidence"], reverse=True)
+    write_csv(report_dir / "mistakes.csv", fields, mistakes)
+    write_csv(report_dir / "per_class.csv", list(per_class[0]), per_class)
+    with (report_dir / "confusion_matrix.csv").open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["true_class / predicted_class"] + list(range(11)))
+        writer.writerows([[i] + matrix[i].tolist() for i in range(11)])
+    with SummaryWriter(str(log_dir)) as writer:
+        for key in ("accuracy", "loss", "macro_f1", "weighted_f1"):
+            writer.add_scalar(f"Validation/{key}", metrics[key], 0)
+        writer.add_text("Analysis/checkpoint", str(checkpoint_path), 0)
+        for row in per_class:
+            writer.add_scalar(f"Recall/{row['class_id']}_{row['class_name']}", row["recall"], 0)
+        for filename, values, is_normalized in [
+            ("confusion_matrix", matrix, False), ("confusion_matrix_normalized", normalized, True),
+        ]:
+            fig = confusion_figure(values, is_normalized)
+            fig.savefig(report_dir / f"{filename}.png", dpi=160)
+            writer.add_figure(f"Validation/{filename}", fig, 0)
+            plt.close(fig)
+        fig = mistakes_figure(mistakes, Path(val_dataset.root_dir), val_transform, normalization)
+        if fig is not None:
+            fig.savefig(report_dir / "mistakes.png", dpi=140)
+            writer.add_figure("Validation/mistakes", fig, 0)
+            plt.close(fig)
+    print(f"\nValidation loss: {metrics['loss']:.4f} | Accuracy: {accuracy:.2%} | Macro F1: {metrics['macro_f1']:.4f}")
+    for row in per_class:
+        print(f"{row['class_id']:2d} {row['class_name']:16s} support={row['support']:4d} "
+              f"precision={row['precision']:.2%} recall={row['recall']:.2%} F1={row['f1']:.4f}")
+    print(f"\nReports: {report_dir}\nTensorBoard: {log_dir}")
+
+
+if __name__ == "__main__":
+    main()
