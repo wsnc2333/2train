@@ -23,6 +23,8 @@ NUM_CLASSES = 11
 WEIGHT_DECAY = 0.01  # 显式保留原先 AdamW 的默认值，便于实验比较。
 DROPOUT = 0.2
 SEED = 42
+EXPERIMENT_A_LR = 0.0003
+EXPERIMENT_A_MIN_LR = 0.00001
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -71,18 +73,40 @@ def save_checkpoint(value, path):
     os.replace(temporary, path)
 
 
+def configure_scheduler(optimizer, config, checkpoint, new_experiment):
+    """必须在恢复优化器之后调用，防止旧状态覆盖实验 A 的新学习率。"""
+    if new_experiment:
+        for group in optimizer.param_groups:
+            group["lr"] = config["lr"]
+            group["initial_lr"] = config["lr"]
+    if config.get("scheduler", "constant") == "constant":
+        return None
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=config["scheduler_t_max"], eta_min=config["min_lr"])
+    if not new_experiment:
+        state = checkpoint.get("scheduler_state_dict") if checkpoint else None
+        if state is None:
+            raise ValueError("余弦续训断点缺少调度器状态，不能准确恢复")
+        scheduler.load_state_dict(state)
+    return scheduler
+
+
 def main():
     parser = argparse.ArgumentParser(description="Food-11 ResNet-18 training")
-    parser.add_argument("--epochs", type=int, default=EPOCHS,
-                        help="总训练轮数；续训时也是总轮数，而非额外轮数")
+    parser.add_argument("--epochs", type=int,
+                        help="总训练轮数；新训练默认 20，普通续训默认沿用断点目标轮数")
     parser.add_argument("--resume", type=Path, help="从 last_checkpoint.pth 恢复训练")
+    parser.add_argument("--experiment-a", action="store_true",
+                        help="从断点另开实验 A：恢复优化器后覆盖 LR=0.0003，余弦降至 0.00001；默认再训 30 轮")
     parser.add_argument("--smoke-test", action="store_true",
                         help="仅用少量样本运行一轮，检查训练、日志与保存流程")
     args = parser.parse_args()
-    if args.epochs < 1:
+    if args.epochs is not None and args.epochs < 1:
         parser.error("--epochs 必须大于 0")
     if args.smoke_test and args.resume:
         parser.error("--smoke-test 不能与 --resume 同时使用")
+    if args.experiment_a and not args.resume:
+        parser.error("--experiment-a 必须与 --resume 一起使用")
 
     # 延迟导入：导入 train.py 不启动训练，也不要求立即安装 TensorBoard。
     try:
@@ -101,9 +125,18 @@ def main():
     checkpoint = None
     if args.resume:
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if "optimizer_state_dict" not in checkpoint:
+            parser.error("续训需要完整 last_checkpoint.pth，不能使用仅含权重的 best_model.pth")
         config = dict(checkpoint["config"])
         if config["smoke_test"]:
             parser.error("短测检查点仅用于检查流程，请重新启动正式实验")
+        # 保持对照条件一致，不悄悄采用后来改过的增强或批次大小。
+        current_settings = {"train_transform": repr(train_transform),
+                            "val_transform": repr(val_transform),
+                            "batch_size": train_loader.batch_size}
+        for key, value in current_settings.items():
+            if key in config and config[key] != value:
+                parser.error(f"当前 {key} 与断点不同，请恢复原设置后续训")
     else:
         stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d_%H%M%S_%f")
         prefix = "smoke" if args.smoke_test else "resnet18"
@@ -116,7 +149,29 @@ def main():
             "val_transform": repr(val_transform),
             "torch_version": str(torch.__version__),
         }
-    config["epochs"] = 1 if args.smoke_test else args.epochs
+    if args.experiment_a:
+        target_epoch = args.epochs if args.epochs is not None else checkpoint["epoch"] + 30
+        extra_epochs = target_epoch - checkpoint["epoch"]
+        if extra_epochs < 2:
+            parser.error("实验 A 至少需要新增两轮，以覆盖余弦学习率的两个端点")
+        stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d_%H%M%S_%f")
+        config.update({
+            "parent_run_name": config["run_name"],
+            "parent_checkpoint": str(args.resume.resolve()),
+            "parent_best_acc": checkpoint["best_acc"],
+            "start_epoch": checkpoint["epoch"],
+            "run_name": f"experiment_a_resnet18_{stamp}",
+            "lr": EXPERIMENT_A_LR, "min_lr": EXPERIMENT_A_MIN_LR,
+            "scheduler": "cosine", "scheduler_end_epoch": target_epoch,
+            # 第一个新增 epoch 用 3e-4，最后一个新增 epoch 用 1e-5。
+            "scheduler_t_max": extra_epochs - 1,
+            "epochs": target_epoch,
+        })
+    else:
+        config["epochs"] = 1 if args.smoke_test else (
+            args.epochs if args.epochs is not None else config.get("epochs", EPOCHS))
+        if config.get("scheduler") == "cosine" and config["epochs"] != config["scheduler_end_epoch"]:
+            parser.error("恢复余弦实验应沿用原目标轮数；改变训练预算请用 --experiment-a 另开实验")
 
     random.seed(config["seed"])
     torch.manual_seed(config["seed"])
@@ -144,7 +199,7 @@ def main():
     model = FoodResNet18(num_classes=config["num_classes"], dropout=config["dropout"]).to(device)
     # 3. 定义损失函数。
     criterion = nn.CrossEntropyLoss()
-    # 4. 定义优化器；暂时保持固定学习率作为基准。
+    # 4. 恢复 AdamW 动量等状态后，实验 A 再单独修改学习率。
     optimizer = optim.AdamW(model.parameters(), lr=config["lr"],
                            weight_decay=config["weight_decay"])
     start_epoch, best_acc = 0, -1.0  # 即使首轮准确率为 0，也保存最佳模型。
@@ -160,17 +215,26 @@ def main():
         if start_epoch >= config["epochs"]:
             parser.error(f"检查点已完成 {start_epoch} 轮，请设置更大的 --epochs")
 
-    # 每个实验使用独立目录；续训沿用原实验编号和日志曲线。
+    scheduler = configure_scheduler(optimizer, config, checkpoint, args.experiment_a)
+    if args.experiment_a:
+        # 新目录中的 best 只比较新增轮数，原实验的最佳权重保留在原目录。
+        best_acc = -1.0
+
+    # 普通续训沿用编号；实验 A 生成独立编号，不写入父实验目录。
     run_name = config["run_name"]
     log_dir = PROJECT_ROOT / "runs" / run_name
     checkpoint_dir = PROJECT_ROOT / "checkpoints" / run_name
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_dir.mkdir(parents=True, exist_ok=not args.experiment_a)
     (checkpoint_dir / "config.json").write_text(
         json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # 如果从较早的检查点恢复，隐藏日志中超出该检查点的旧记录。
-    writer = SummaryWriter(str(log_dir), purge_step=start_epoch + 1 if checkpoint else None)
+    writer = SummaryWriter(str(log_dir), purge_step=start_epoch + 1 if checkpoint and not args.experiment_a else None)
     print(f"Device: {device}\nLogs: {log_dir}\nCheckpoints: {checkpoint_dir}", flush=True)
+    if args.experiment_a:
+        print(f"Experiment A: epochs {start_epoch + 1}–{config['epochs']}, "
+              f"LR {config['lr']:.6g} -> {config['min_lr']:.6g}; "
+              f"parent best validation: {config['parent_best_acc']:.2%}", flush=True)
     try:
         writer.add_text("Experiment/config", "```json\n" + json.dumps(config, ensure_ascii=False, indent=2) + "\n```", start_epoch)
         writer.add_text("Model/structure", "```text\n" + str(model) + "\n```", start_epoch)
@@ -178,6 +242,7 @@ def main():
         # 5. 训练循环，每轮结束后执行验证并记录曲线。
         for epoch in range(start_epoch, config["epochs"]):
             started = time.perf_counter()
+            epoch_lr = optimizer.param_groups[0]["lr"]
             train_metrics = run_epoch(model, train_loader, criterion, device, optimizer)
             # 6. 验证模型：固定预处理，不更新参数。
             val_metrics = run_epoch(model, val_loader, criterion, device)
@@ -186,24 +251,27 @@ def main():
             for phase, metrics in (("train", train_metrics), ("validation", val_metrics)):
                 writer.add_scalar(f"Loss/{phase}", metrics["loss"], step)
                 writer.add_scalar(f"Accuracy/{phase}", metrics["accuracy"], step)
-            # 准确率存为 0~1；目前学习率固定，曲线为水平线是正常的。
-            writer.add_scalar("LearningRate", optimizer.param_groups[0]["lr"], step)
+            # 记录这一轮真正使用的学习率，而非下一轮的学习率。
+            writer.add_scalar("LearningRate", epoch_lr, step)
             writer.add_scalar("Time/epoch_seconds", elapsed, step)
             writer.flush()
 
             print(f"Epoch [{step}/{config['epochs']}] "
                   f"Train Loss: {train_metrics['loss']:.4f} Acc: {train_metrics['accuracy']:.2%} | "
                   f"Val Loss: {val_metrics['loss']:.4f} Acc: {val_metrics['accuracy']:.2%} | "
-                  f"{elapsed:.1f}s", flush=True)
+                  f"LR: {epoch_lr:.6g} | {elapsed:.1f}s", flush=True)
 
             # 7. 最佳权重用于预测；完整的最新检查点用于断点续训。
             if val_metrics["accuracy"] > best_acc:
                 best_acc = val_metrics["accuracy"]
                 save_checkpoint(model.state_dict(), checkpoint_dir / "best_model.pth")
+            if scheduler is not None and step < config["scheduler_end_epoch"]:
+                scheduler.step()
             save_checkpoint({
                 "epoch": step, "best_acc": best_acc, "config": config,
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
                 "train_metrics": train_metrics, "val_metrics": val_metrics,
                 "torch_rng_state": torch.get_rng_state(),
                 "python_rng_state": random.getstate(),

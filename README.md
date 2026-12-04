@@ -77,6 +77,40 @@ ssh -p 25520 -L 16006:127.0.0.1:6006 vipuser@223.109.239.11
 
 模型保存在 `checkpoints/<运行名称>/`。
 
+## 实验 A：降低学习率并余弦衰减
+
+同步新版 `script/train.py` 后，在服务器执行：
+
+```bash
+cd ~/2train
+source .venv/bin/activate
+python script/train.py \
+  --resume checkpoints/resnet18_20261204_151233_251195/last_checkpoint.pth \
+  --experiment-a \
+  --epochs 90
+```
+
+从第 60 轮完整断点恢复模型、AdamW 动量与随机状态，第 61–90 轮共新增 30 轮。
+恢复优化器后再将学习率覆盖为 0.0003，并按 epoch 余弦下降；第 90 轮实际使用
+0.00001。其余设置沿用断点，并核对当前增强、验证预处理和 batch size 是否一致。
+省略 `--epochs` 时，实验 A 默认在所给断点上新增 30 轮。
+
+日志和模型另存到 `runs/experiment_a_resnet18_<时间>/` 和
+`checkpoints/experiment_a_resnet18_<时间>/`，原目录不变。新目录的 `best_model.pth`
+是新增轮数中的最佳权重；原实验 78.66% 的最佳权重仍在原目录，最终比较两者。
+`config.json` 记录父实验路径、原最佳准确率、调度器参数。
+终端和 TensorBoard 的 `LearningRate` 都记录该轮实际使用的学习率。
+
+实验 A 若中断，使用新目录的完整断点恢复；不要再次加 `--experiment-a`，否则会
+另开实验并重置衰减计划：
+
+```bash
+python script/train.py --resume checkpoints/experiment_a_resnet18_实际时间/last_checkpoint.pth
+```
+
+普通恢复会读取原定的目标轮数和调度器状态。对于已有余弦实验，不允许普通恢复时
+改变目标轮数，避免无意改变实验或使学习率在最低点后反弹。
+
 ## 验证集分析（课件任务点 5）
 
 在项目根目录运行，替换为本次训练的实际权重路径：
