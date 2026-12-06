@@ -74,7 +74,7 @@ def save_checkpoint(value, path):
 
 
 def configure_scheduler(optimizer, config, checkpoint, new_experiment):
-    """必须在恢复优化器之后调用，防止旧状态覆盖实验 A 的新学习率。"""
+    """必须在恢复优化器之后调用，防止旧状态覆盖新实验的学习率。"""
     if new_experiment:
         for group in optimizer.param_groups:
             group["lr"] = config["lr"]
@@ -96,19 +96,24 @@ def main():
     parser.add_argument("--epochs", type=int,
                         help="总训练轮数；新训练默认 20，普通续训默认沿用断点目标轮数")
     parser.add_argument("--resume", type=Path, help="从 last_checkpoint.pth 恢复训练")
-    parser.add_argument("--experiment-a", action="store_true",
+    experiments = parser.add_mutually_exclusive_group()
+    experiments.add_argument("--experiment-a", action="store_true",
                         help="从断点另开实验 A：恢复优化器后覆盖 LR=0.0003，余弦降至 0.00001；默认再训 30 轮")
+    experiments.add_argument("--experiment-b", action="store_true",
+                        help="从断点另开实验 B：沿用 A 的学习率计划，仅训练损失增加 label_smoothing=0.1；默认再训 30 轮")
     parser.add_argument("--smoke-test", action="store_true",
                         help="仅用少量样本运行一轮，检查训练、日志与保存流程")
     args = parser.parse_args()
+    new_experiment = args.experiment_a or args.experiment_b
+    experiment_name = "B" if args.experiment_b else "A"
     if args.epochs is not None and args.epochs < 1:
         parser.error("--epochs 必须大于 0")
     if args.smoke_test and args.resume:
         parser.error("--smoke-test 不能与 --resume 同时使用")
-    if args.experiment_a and not args.resume:
-        parser.error("--experiment-a 必须与 --resume 一起使用")
+    if new_experiment and not args.resume:
+        parser.error("--experiment-a / --experiment-b 必须与 --resume 一起使用")
 
-    # 延迟导入：导入 train.py 不启动训练，也不要求立即安装 TensorBoard。
+    # 延迟导入：导入 train.py 不直接启动训练
     try:
         from torch.utils.tensorboard import SummaryWriter
     except ModuleNotFoundError as exc:
@@ -128,6 +133,8 @@ def main():
         if "optimizer_state_dict" not in checkpoint:
             parser.error("续训需要完整 last_checkpoint.pth，不能使用仅含权重的 best_model.pth")
         config = dict(checkpoint["config"])
+        if config.get("model", "resnet18") != "resnet18":
+            parser.error("此入口只训练 ResNet18；VGG16 请使用 train_VGG16.py")
         if config["smoke_test"]:
             parser.error("短测检查点仅用于检查流程，请重新启动正式实验")
         # 保持对照条件一致，不悄悄采用后来改过的增强或批次大小。
@@ -144,23 +151,24 @@ def main():
             "run_name": f"{prefix}_{stamp}", "lr": LR,
             "weight_decay": WEIGHT_DECAY, "num_classes": NUM_CLASSES,
             "dropout": DROPOUT, "seed": SEED, "smoke_test": args.smoke_test,
-            "pretrained": False,
+            "pretrained": False, "label_smoothing": 0.0,
             "train_transform": repr(train_transform),
             "val_transform": repr(val_transform),
             "torch_version": str(torch.__version__),
         }
-    if args.experiment_a:
+    if new_experiment:
         target_epoch = args.epochs if args.epochs is not None else checkpoint["epoch"] + 30
         extra_epochs = target_epoch - checkpoint["epoch"]
         if extra_epochs < 2:
-            parser.error("实验 A 至少需要新增两轮，以覆盖余弦学习率的两个端点")
+            parser.error("新实验至少需要新增两轮，以覆盖余弦学习率的两个端点")
         stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d_%H%M%S_%f")
         config.update({
             "parent_run_name": config["run_name"],
             "parent_checkpoint": str(args.resume.resolve()),
             "parent_best_acc": checkpoint["best_acc"],
             "start_epoch": checkpoint["epoch"],
-            "run_name": f"experiment_a_resnet18_{stamp}",
+            "run_name": f"experiment_{experiment_name.lower()}_resnet18_{stamp}",
+            "label_smoothing": 0.1 if args.experiment_b else 0.0,
             "lr": EXPERIMENT_A_LR, "min_lr": EXPERIMENT_A_MIN_LR,
             "scheduler": "cosine", "scheduler_end_epoch": target_epoch,
             # 第一个新增 epoch 用 3e-4，最后一个新增 epoch 用 1e-5。
@@ -171,17 +179,17 @@ def main():
         config["epochs"] = 1 if args.smoke_test else (
             args.epochs if args.epochs is not None else config.get("epochs", EPOCHS))
         if config.get("scheduler") == "cosine" and config["epochs"] != config["scheduler_end_epoch"]:
-            parser.error("恢复余弦实验应沿用原目标轮数；改变训练预算请用 --experiment-a 另开实验")
+            parser.error("恢复余弦实验应沿用原目标轮数；改变训练预算请用 --experiment-a 或 --experiment-b 另开实验")
 
     random.seed(config["seed"])
     torch.manual_seed(config["seed"])
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(config["seed"])
-    # 固定种子有助于比较；不承诺不同设备、软件版本间逐位复现。
+
 
     if args.smoke_test:
         from torch.utils.data import DataLoader, Subset
-        # 每类各取两张，覆盖全部标签；短测结果不代表模型准确率。
+        # 每类各取两张，覆盖全部标签；
         def small_loader(loader, shuffle):
             indices = []
             for label in range(NUM_CLASSES):
@@ -197,9 +205,11 @@ def main():
 
     # 2. 初始化模型：不加载预训练参数，训练全部网络参数。
     model = FoodResNet18(num_classes=config["num_classes"], dropout=config["dropout"]).to(device)
-    # 3. 定义损失函数。
-    criterion = nn.CrossEntropyLoss()
-    # 4. 恢复 AdamW 动量等状态后，实验 A 再单独修改学习率。
+    # 3. 实验 B 只平滑训练标签，减少对训练样本的过度自信。
+    # 验证保持普通交叉熵，保证与实验 A 的验证损失可比较；旧断点默认不平滑。
+    train_criterion = nn.CrossEntropyLoss(label_smoothing=config.get("label_smoothing", 0.0))
+    val_criterion = nn.CrossEntropyLoss()
+    # 4. 恢复 AdamW 动量等状态后，新实验再单独修改学习率。
     optimizer = optim.AdamW(model.parameters(), lr=config["lr"],
                            weight_decay=config["weight_decay"])
     start_epoch, best_acc = 0, -1.0  # 即使首轮准确率为 0，也保存最佳模型。
@@ -215,25 +225,26 @@ def main():
         if start_epoch >= config["epochs"]:
             parser.error(f"检查点已完成 {start_epoch} 轮，请设置更大的 --epochs")
 
-    scheduler = configure_scheduler(optimizer, config, checkpoint, args.experiment_a)
-    if args.experiment_a:
+    scheduler = configure_scheduler(optimizer, config, checkpoint, new_experiment)
+    if new_experiment:
         # 新目录中的 best 只比较新增轮数，原实验的最佳权重保留在原目录。
         best_acc = -1.0
 
-    # 普通续训沿用编号；实验 A 生成独立编号，不写入父实验目录。
+    # 普通续训沿用编号；新实验生成独立编号，不写入父实验目录。
     run_name = config["run_name"]
     log_dir = PROJECT_ROOT / "runs" / run_name
     checkpoint_dir = PROJECT_ROOT / "checkpoints" / run_name
-    checkpoint_dir.mkdir(parents=True, exist_ok=not args.experiment_a)
+    checkpoint_dir.mkdir(parents=True, exist_ok=not new_experiment)
     (checkpoint_dir / "config.json").write_text(
         json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # 如果从较早的检查点恢复，隐藏日志中超出该检查点的旧记录。
-    writer = SummaryWriter(str(log_dir), purge_step=start_epoch + 1 if checkpoint and not args.experiment_a else None)
+    writer = SummaryWriter(str(log_dir), purge_step=start_epoch + 1 if checkpoint and not new_experiment else None)
     print(f"Device: {device}\nLogs: {log_dir}\nCheckpoints: {checkpoint_dir}", flush=True)
-    if args.experiment_a:
-        print(f"Experiment A: epochs {start_epoch + 1}–{config['epochs']}, "
+    if new_experiment:
+        print(f"Experiment {experiment_name}: epochs {start_epoch + 1}–{config['epochs']}, "
               f"LR {config['lr']:.6g} -> {config['min_lr']:.6g}; "
+              f"label_smoothing: {config['label_smoothing']}; "
               f"parent best validation: {config['parent_best_acc']:.2%}", flush=True)
     try:
         writer.add_text("Experiment/config", "```json\n" + json.dumps(config, ensure_ascii=False, indent=2) + "\n```", start_epoch)
@@ -243,9 +254,9 @@ def main():
         for epoch in range(start_epoch, config["epochs"]):
             started = time.perf_counter()
             epoch_lr = optimizer.param_groups[0]["lr"]
-            train_metrics = run_epoch(model, train_loader, criterion, device, optimizer)
+            train_metrics = run_epoch(model, train_loader, train_criterion, device, optimizer)
             # 6. 验证模型：固定预处理，不更新参数。
-            val_metrics = run_epoch(model, val_loader, criterion, device)
+            val_metrics = run_epoch(model, val_loader, val_criterion, device)
             elapsed = time.perf_counter() - started
             step = epoch + 1
             for phase, metrics in (("train", train_metrics), ("validation", val_metrics)):

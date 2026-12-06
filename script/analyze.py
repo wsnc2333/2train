@@ -91,6 +91,28 @@ def write_csv(path, fields, rows):
         writer.writerows(rows)
 
 
+def select_model(state, config, requested="auto"):
+    """识别新旧断点，避免把 VGG 权重加载进 ResNet；不依赖目录名称猜测。"""
+    if "features.0.weight" in state and "classifier.6.weight" in state:
+        inferred = "vgg16"
+    elif "backbone.conv1.weight" in state and "backbone.fc.1.weight" in state:
+        inferred = "resnet18"
+    else:
+        raise ValueError("无法识别模型权重，请使用本项目生成的 ResNet18 或 VGG16 权重")
+    if config.get("model", inferred) != inferred or requested not in ("auto", inferred):
+        raise ValueError(f"指定模型或配置与权重不符：权重属于 {inferred}")
+    return inferred
+
+
+def write_submission(path, rows):
+    """课件未给出列模板：Id 保留完整文件名，Category 为预测类别，不导出真实标签。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    write_csv(temporary, ["Id", "Category"],
+              [{"Id": row["filename"], "Category": row["predicted_label"]} for row in rows])
+    temporary.replace(path)
+
+
 def main(split="validation"):
     if split not in ("validation", "evaluation"):
         raise ValueError("只支持 validation 或 evaluation")
@@ -98,12 +120,17 @@ def main(split="validation"):
     parser = argparse.ArgumentParser(description=f"Food-11 {phase}：准确率、损失、混淆矩阵和错例")
     parser.add_argument("--checkpoint", type=Path, required=True,
                         help="best_model.pth 或 last_checkpoint.pth，推荐最佳权重")
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--model", choices=["auto", "resnet18", "vgg16"], default="auto",
+                        help="默认根据权重识别，旧 ResNet 命令仍可使用")
+    parser.add_argument("--output", type=Path, help="仅测试集：提交 CSV 路径；默认 ans_vgg.csv / ans_ours.csv")
+    parser.add_argument("--batch-size", type=int, help="默认 ResNet18=32，VGG16=8")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     args = parser.parse_args()
-    if args.batch_size < 1 or args.num_workers < 0:
+    if (args.batch_size is not None and args.batch_size < 1) or args.num_workers < 0:
         parser.error("batch-size 必须大于 0，num-workers 不能小于 0")
+    if args.output and (split != "evaluation" or args.output.suffix.lower() != ".csv"):
+        parser.error("--output 仅用于测试集，路径必须以 .csv 结尾")
     checkpoint_path = args.checkpoint.expanduser().resolve()
     if not checkpoint_path.is_file():
         parser.error(f"找不到模型：{checkpoint_path}")
@@ -132,15 +159,28 @@ def main(split="validation"):
         parser.error("当前验证预处理与训练记录不一致，请恢复该模型训练时的 IMAGE_SIZE / Normalize 等设置")
     if not config.get("val_transform"):
         print("提示：缺少训练时的验证预处理记录，使用当前 construct.py 的 val_transform。", flush=True)
-    model = FoodResNet18(num_classes=11, dropout=config.get("dropout", 0.2))
+    try:
+        model_name = select_model(state, config, args.model)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if model_name == "vgg16":
+        if __package__:
+            from .model_VGG16 import build_vgg16
+        else:
+            from model_VGG16 import build_vgg16
+        model = build_vgg16(num_classes=11, dropout=config.get("dropout", 0.5))
+    else:
+        model = FoodResNet18(num_classes=11, dropout=config.get("dropout", 0.2))
     model.load_state_dict(state)
+    del saved, state
     model.to(device).eval()  # 关闭 Dropout，并使用 BatchNorm 的运行统计量。
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False,
+    batch_size = args.batch_size or (8 if model_name == "vgg16" else 32)
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False,
                         num_workers=args.num_workers, pin_memory=device.type == "cuda")
     matrix = np.zeros((11, 11), dtype=np.int64)
     rows = []
     loss_sum = 0.0
-    print(f"Checkpoint: {checkpoint_path}\nDevice: {device}\n{phase} samples: {len(dataset)}", flush=True)
+    print(f"Model: {model_name}\nCheckpoint: {checkpoint_path}\nDevice: {device}\n{phase} samples: {len(dataset)}", flush=True)
     with torch.inference_mode():
         for batch_index, (images, labels) in enumerate(loader, start=1):
             images = images.to(device, non_blocking=True)
@@ -169,7 +209,7 @@ def main(split="validation"):
     per_class = [{"class_id": i, "class_name": name, "support": int(support[i]),
                   "precision": float(precision[i]), "recall": float(recall[i]), "f1": float(f1[i])}
                  for i, name in enumerate(CLASS_NAMES)]
-    metrics = {"checkpoint": str(checkpoint_path), "split": split, "samples": len(rows),
+    metrics = {"checkpoint": str(checkpoint_path), "model": model_name, "split": split, "samples": len(rows),
                "loss": loss_sum / len(rows), "accuracy": accuracy,
                "macro_f1": float(f1.mean()), "weighted_f1": float(np.average(f1, weights=support)),
                "class_names": CLASS_NAMES, "per_class": per_class,
@@ -178,6 +218,13 @@ def main(split="validation"):
     (report_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
     fields = ["filename", "true_label", "predicted_label", "confidence", "correct"]
     write_csv(report_dir / "predictions.csv", fields, rows)
+    if split == "evaluation":
+        filename = "ans_vgg.csv" if model_name == "vgg16" else "ans_ours.csv"
+        submission_path = args.output.expanduser().resolve() if args.output else PROJECT_ROOT / filename
+        write_submission(submission_path, rows)
+        # 每次报告也留一份快照，后续测试覆盖根目录文件时仍能追溯来源。
+        write_submission(report_dir / filename, rows)
+        print(f"Submission: {submission_path} ({len(rows)} rows, Id=filename, Category=prediction)", flush=True)
     mistakes = sorted([row for row in rows if not row["correct"]], key=lambda row: row["confidence"], reverse=True)
     write_csv(report_dir / "mistakes.csv", fields, mistakes)
     write_csv(report_dir / "per_class.csv", list(per_class[0]), per_class)

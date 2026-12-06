@@ -28,6 +28,9 @@ class TinyModel(nn.Module):
 
 
 class ExperimentATest(unittest.TestCase):
+    experiment_flag = "--experiment-a"
+    expected_smoothing = 0.0
+
     def test_branch_and_interrupted_resume(self):
         torch.manual_seed(7)
         random.seed(7)
@@ -62,9 +65,17 @@ class ExperimentATest(unittest.TestCase):
             def invoke(root, checkpoint, new=False):
                 arguments = ["train.py", "--resume", str(checkpoint), "--epochs", "63"]
                 if new:
-                    arguments.append("--experiment-a")
+                    arguments.append(self.experiment_flag)
+                actual_epoch = train.run_epoch
+
+                def checked_epoch(model, loader, criterion, device, optimizer=None):
+                    expected = self.expected_smoothing if optimizer is not None else 0.0
+                    self.assertEqual(criterion.label_smoothing, expected)
+                    return actual_epoch(model, loader, criterion, device, optimizer)
+
                 with patch.object(train, "PROJECT_ROOT", root), patch.object(train, "FoodResNet18", TinyModel), \
                      patch.dict(sys.modules, {"script.construct": fake}), patch.object(sys, "argv", arguments), \
+                     patch.object(train, "run_epoch", checked_epoch), \
                      patch("torch.cuda.is_available", return_value=False), contextlib.redirect_stdout(io.StringIO()):
                     train.main()
 
@@ -73,6 +84,7 @@ class ExperimentATest(unittest.TestCase):
             full_run = next((full_root / "checkpoints").iterdir())
             full = torch.load(full_run / "last_checkpoint.pth", weights_only=True)
             self.assertEqual(full["config"]["parent_best_acc"], 0.7866)
+            self.assertEqual(full["config"]["label_smoothing"], self.expected_smoothing)
             self.assertEqual(full["epoch"], 63)
             self.assertTrue((full_run / "best_model.pth").is_file())
             events = EventAccumulator(str(full_root / "runs" / full_run.name)).Reload()
@@ -100,7 +112,7 @@ class ExperimentATest(unittest.TestCase):
             partial_run = next((partial_root / "checkpoints").iterdir())
             interrupted = partial_run / "last_checkpoint.pth"
             self.assertEqual(torch.load(interrupted, weights_only=True)["epoch"], 61)
-            invoke(partial_root, interrupted)  # 不重复传实验 A 参数，恢复既有调度进度。
+            invoke(partial_root, interrupted)  # 不重复传实验参数，恢复既有调度进度和损失配置。
             resumed = torch.load(interrupted, weights_only=True)
             for key in full["model_state_dict"]:
                 torch.testing.assert_close(full["model_state_dict"][key], resumed["model_state_dict"][key], rtol=0, atol=0)
@@ -124,6 +136,11 @@ class ExperimentATest(unittest.TestCase):
         self.assertAlmostEqual(rates[0], 0.0003)
         self.assertAlmostEqual(rates[-1], 0.00001)
         self.assertTrue(all(a >= b for a, b in zip(rates, rates[1:])))
+
+
+class ExperimentBTest(ExperimentATest):
+    experiment_flag = "--experiment-b"
+    expected_smoothing = 0.1
 
 
 if __name__ == "__main__":

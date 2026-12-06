@@ -18,6 +18,7 @@ events.out.tfevents.*
 
 # 生成的预测结果和临时文件
 ans_ours.csv
+ans_vgg.csv
 /tmp/
 *.log
 *.tmp

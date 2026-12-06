@@ -111,6 +111,28 @@ python script/train.py --resume checkpoints/experiment_a_resnet18_实际时间/l
 普通恢复会读取原定的目标轮数和调度器状态。对于已有余弦实验，不允许普通恢复时
 改变目标轮数，避免无意改变实验或使学习率在最低点后反弹。
 
+## 实验 B：训练标签平滑
+
+先同步新版 `script/train.py`，在服务器项目根目录执行：
+
+```bash
+cd ~/2train
+source .venv/bin/activate
+python script/train.py \
+  --resume checkpoints/resnet18_20261204_151233_251195/last_checkpoint.pth \
+  --experiment-b \
+  --epochs 90
+```
+
+与实验 A 从同一个第 60 轮断点开始，训练第 61–90 轮，学习率从 0.0003
+余弦衰减到 0.00001。仅训练交叉熵增加 `label_smoothing=0.1`，验证仍使用
+普通交叉熵，其他设置沿用断点。A、B 的训练损失定义不同，不能直接比较数值；
+使用验证准确率和验证损失比较效果。
+
+结果写入新的 `checkpoints/experiment_b_resnet18_<时间>/` 和对应 `runs/`
+目录，不覆盖原模型或实验 A。若中断，使用 B 目录中的 `last_checkpoint.pth`
+通过 `--resume` 恢复，不再加 `--experiment-b`，即可继续原调度计划和标签平滑设置。
+
 ## 验证集分析（课件任务点 5）
 
 在项目根目录运行，替换为本次训练的实际权重路径：
@@ -155,9 +177,66 @@ python script/test.py --checkpoint checkpoints/resnet18_20261204_151233_251195/b
 文件种类与验证分析一致。TensorBoard 运行目录以 `analysis_evaluation_` 开头，
 指标使用 `Test/accuracy` 等标签，避免与验证结果混淆。原有 `analyze.py` 仍评估验证集。
 调参依据验证集，测试结果用于最终报告；测试预测明细为报告中的 `predictions.csv`，
-此入口不生成提交格式尚未确认的 `ans_ours.csv`。
+同时生成项目根目录的 `ans_ours.csv`（ResNet）或 `ans_vgg.csv`（VGG16）。
+`--model auto` 为默认值，会根据权重识别架构；也可显式指定 `--model resnet18`
+或 `--model vgg16`，若指定架构与权重不符会报错。
+
+## VGG16（课件任务点 7、8）
+
+使用标准 D 配置：13 个卷积层 + 3 个全连接层，不加 BatchNorm，最后输出 11 类。
+不使用预训练权重，全部参数训练。原文件中的 `freeze_features=True` 已修正：
+冻结随机初始化的卷积层会使特征提取器无法学习。分类器保留两个 Dropout(0.5)。
+`model_VGG16.py` 保留 `build_vgg16` 函数，但明确拒绝启用预训练或冻结特征层。
+
+在 Ubuntu 项目根目录依次执行：
+
+```bash
+cd ~/2train
+source .venv/bin/activate
+
+# 按题目要求打印结构，同时检查输入 [1,3,224,224] -> 输出 [1,11]
+python script/model_VGG16.py
+
+# 可选：用每类两张图片跑一轮检查流程，结果不能用于正式实验
+python script/train_VGG16.py --smoke-test
+
+# 正式从零训练；默认 batch size=8、SGD(lr=0.01, momentum=0.9)
+python script/train_VGG16.py --epochs 30 --batch-size 8
+
+# 验证集分析（替换为正式训练打印的实际目录，勿选 smoke_vgg16）
+python script/analyze.py --model vgg16 --checkpoint checkpoints/vgg16_实际时间/best_model.pth
+
+# 测试准确率、混淆矩阵，并导出项目根目录的 ans_vgg.csv
+python script/test.py --model vgg16 --checkpoint checkpoints/vgg16_实际时间/best_model.pth
+
+# 从 VGG 的完整断点继续训练到总共 40 轮
+python script/train_VGG16.py --resume checkpoints/vgg16_实际时间/last_checkpoint.pth --epochs 40
+```
+
+独立训练脚本复用现有数据增强和验证预处理。SGD 权重衰减为 0.0005，StepLR
+每 10 轮将学习率乘 0.1，默认训练 30 轮。这些是起始实验参数，不保证达到某一准确率。
+日志在 `runs/vgg16_<时间>/`，权重、完整断点、配置和 `model_structure.txt` 在
+`checkpoints/vgg16_<时间>/`。支持 TensorBoard、断点恢复和最佳模型保存。
+续训时沿用保存的批次大小、优化器和调度器；不要传入 ResNet 的断点。
+标准 VGG16 的权重约 537 MB，带 SGD 动量的完整断点约 1.1 GB，需预留磁盘空间。
+若显存不足，可在新训练时用 `--batch-size 4`；评估也支持该选项。
+
+CSV 目前采用明确约定的两列（截图只规定文件名，未给列模板）：
+
+```csv
+Id,Category
+0_0.jpg,3
+0_1.jpg,0
+```
+
+`Id` 是完整测试图片文件名，`Category` 是预测类别 0–10，不含真实标签或置信度。
+按文件名字典序排列，每张图片一行，完整数据集应有 3347 行加表头。
+若老师另有编号或列名模板，需要按模板调整；不要把此约定视为已确认的评分格式。
+可加 `--output reports/my_vgg_predictions.csv` 指定导出位置，现有文件会替换；
+每次分析的报告目录也保留一份 CSV 快照用于追溯。
 
 ## 官方参考
 
 - [PyTorch 安装命令](https://pytorch.org/get-started/previous-versions/)
 - [KaggleHub 下载与认证](https://github.com/Kaggle/kagglehub)
+- [torchvision VGG 官方实现](https://docs.pytorch.org/vision/0.22/_modules/torchvision/models/vgg.html)
