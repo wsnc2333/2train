@@ -9,6 +9,7 @@ import time
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from torchvision.transforms import v2
 
 if __package__:
     from .model import FoodResNet18
@@ -28,7 +29,7 @@ EXPERIMENT_A_MIN_LR = 0.00001
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def run_epoch(model, loader, criterion, device, optimizer=None):
+def run_epoch(model, loader, criterion, device, optimizer=None, mixup=None):
     """有 optimizer 时训练，否则验证；指标均按实际样本数量统计。"""
     training = optimizer is not None
     model.train(training)
@@ -43,6 +44,11 @@ def run_epoch(model, loader, criterion, device, optimizer=None):
                 # 清除之前的梯度。
                 optimizer.zero_grad(set_to_none=True)
 
+            if training and mixup is not None:
+                # MixUp 在 batch 上同时混合图片与标签，而不是放进单张图片的 transform。
+                # 标签由 [B] 变为 [B, num_classes]，每行是一组类别权重。
+                images, labels = mixup(images, labels)
+
             # 前向传播、计算损失；CrossEntropyLoss 直接接收 logits。
             outputs = model(images)
             loss = criterion(outputs, labels)
@@ -55,7 +61,13 @@ def run_epoch(model, loader, criterion, device, optimizer=None):
 
             batch_size = labels.size(0)
             loss_sum += loss.item() * batch_size
-            correct += (outputs.detach().argmax(dim=1) == labels).sum().item()
+            predictions = outputs.detach().argmax(dim=1)
+            if training and mixup is not None:
+                # 混合图片没有唯一硬标签：按预测类别对应的混合权重计分。
+                # 例如 0.8*A + 0.2*B，预测 A 得 0.8 分；不能与普通准确率直接比较。
+                correct += labels.gather(1, predictions[:, None]).sum().item()
+            else:
+                correct += (predictions == labels).sum().item()
             total += batch_size
             if batch_index % 50 == 0:
                 phase = "Train" if training else "Validation"
@@ -95,23 +107,30 @@ def main():
     parser = argparse.ArgumentParser(description="Food-11 ResNet-18 training")
     parser.add_argument("--epochs", type=int,
                         help="总训练轮数；新训练默认 20，普通续训默认沿用断点目标轮数")
-    parser.add_argument("--resume", type=Path, help="从 last_checkpoint.pth 恢复训练")
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument("--resume", type=Path, help="从 last_checkpoint.pth 恢复训练")
+    sources.add_argument("--init-weights", type=Path,
+                         help="实验 C：加载自己训练的 best_model.pth；同目录需有 config.json")
     experiments = parser.add_mutually_exclusive_group()
     experiments.add_argument("--experiment-a", action="store_true",
                         help="从断点另开实验 A：恢复优化器后覆盖 LR=0.0003，余弦降至 0.00001；默认再训 30 轮")
     experiments.add_argument("--experiment-b", action="store_true",
                         help="从断点另开实验 B：沿用 A 的学习率计划，仅训练损失增加 label_smoothing=0.1；默认再训 30 轮")
+    experiments.add_argument("--experiment-c", action="store_true",
+                        help="从最佳权重另开实验 C：MixUp alpha=0.2，重新建立 AdamW，LR 0.0001 -> 0.00001；默认新训 20 轮")
     parser.add_argument("--smoke-test", action="store_true",
                         help="仅用少量样本运行一轮，检查训练、日志与保存流程")
     args = parser.parse_args()
-    new_experiment = args.experiment_a or args.experiment_b
-    experiment_name = "B" if args.experiment_b else "A"
+    new_experiment = args.experiment_a or args.experiment_b or args.experiment_c
+    experiment_name = "C" if args.experiment_c else ("B" if args.experiment_b else "A")
     if args.epochs is not None and args.epochs < 1:
         parser.error("--epochs 必须大于 0")
-    if args.smoke_test and args.resume:
-        parser.error("--smoke-test 不能与 --resume 同时使用")
-    if new_experiment and not args.resume:
+    if args.smoke_test and (args.resume or args.init_weights):
+        parser.error("--smoke-test 不能与 --resume / --init-weights 同时使用")
+    if (args.experiment_a or args.experiment_b) and not args.resume:
         parser.error("--experiment-a / --experiment-b 必须与 --resume 一起使用")
+    if args.experiment_c != bool(args.init_weights):
+        parser.error("--experiment-c 必须与 --init-weights 一起使用；中断续训只传 --resume")
 
     # 延迟导入：导入 train.py 不直接启动训练
     try:
@@ -128,11 +147,21 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     checkpoint = None
+    initial_weights = None
     if args.resume:
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
         if "optimizer_state_dict" not in checkpoint:
             parser.error("续训需要完整 last_checkpoint.pth，不能使用仅含权重的 best_model.pth")
         config = dict(checkpoint["config"])
+    elif args.init_weights:
+        config_path = args.init_weights.parent / "config.json"
+        if not config_path.is_file():
+            parser.error("--init-weights 同目录缺少 config.json，无法核对模型和数据设置")
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        initial_weights = torch.load(args.init_weights, map_location="cpu", weights_only=True)
+        if "model_state_dict" in initial_weights:
+            parser.error("--init-weights 请指定仅含权重的 best_model.pth")
+    if args.resume or args.init_weights:
         if config.get("model", "resnet18") != "resnet18":
             parser.error("此入口只训练 ResNet18；VGG16 请使用 train_VGG16.py")
         if config["smoke_test"]:
@@ -156,7 +185,26 @@ def main():
             "val_transform": repr(val_transform),
             "torch_version": str(torch.__version__),
         }
-    if new_experiment:
+    if args.experiment_c:
+        target_epoch = args.epochs if args.epochs is not None else 20
+        if target_epoch < 2:
+            parser.error("实验 C 至少需要两轮，以覆盖余弦学习率的两个端点")
+        parent_run_name = config["run_name"]
+        # 最佳权重不含其对应轮次或优化器；C 独立编号 1–20，不冒充从 B 第 90 轮恢复。
+        for key in ("parent_best_acc", "parent_checkpoint", "parent_run_name", "start_epoch"):
+            config.pop(key, None)
+        stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d_%H%M%S_%f")
+        config.update({
+            "run_name": f"experiment_c_resnet18_{stamp}",
+            "parent_run_name": parent_run_name,
+            "parent_checkpoint": str(args.init_weights.resolve()),
+            "initialization": "weights_only", "optimizer_reset": True, "start_epoch": 0,
+            "lr": 0.0001, "min_lr": 0.00001,
+            "mixup_alpha": 0.2, "label_smoothing": config.get("label_smoothing", 0.1),
+            "scheduler": "cosine", "scheduler_end_epoch": target_epoch,
+            "scheduler_t_max": target_epoch - 1, "epochs": target_epoch,
+        })
+    elif new_experiment:
         target_epoch = args.epochs if args.epochs is not None else checkpoint["epoch"] + 30
         extra_epochs = target_epoch - checkpoint["epoch"]
         if extra_epochs < 2:
@@ -169,6 +217,7 @@ def main():
             "start_epoch": checkpoint["epoch"],
             "run_name": f"experiment_{experiment_name.lower()}_resnet18_{stamp}",
             "label_smoothing": 0.1 if args.experiment_b else 0.0,
+            "mixup_alpha": 0.0,
             "lr": EXPERIMENT_A_LR, "min_lr": EXPERIMENT_A_MIN_LR,
             "scheduler": "cosine", "scheduler_end_epoch": target_epoch,
             # 第一个新增 epoch 用 3e-4，最后一个新增 epoch 用 1e-5。
@@ -205,10 +254,14 @@ def main():
 
     # 2. 初始化模型：不加载预训练参数，训练全部网络参数。
     model = FoodResNet18(num_classes=config["num_classes"], dropout=config["dropout"]).to(device)
+    if initial_weights is not None:
+        model.load_state_dict(initial_weights)
     # 3. 实验 B 只平滑训练标签，减少对训练样本的过度自信。
     # 验证保持普通交叉熵，保证与实验 A 的验证损失可比较；旧断点默认不平滑。
     train_criterion = nn.CrossEntropyLoss(label_smoothing=config.get("label_smoothing", 0.0))
     val_criterion = nn.CrossEntropyLoss()
+    mixup = (v2.MixUp(alpha=config["mixup_alpha"], num_classes=config["num_classes"])
+             if config.get("mixup_alpha", 0.0) > 0 else None)
     # 4. 恢复 AdamW 动量等状态后，新实验再单独修改学习率。
     optimizer = optim.AdamW(model.parameters(), lr=config["lr"],
                            weight_decay=config["weight_decay"])
@@ -242,10 +295,12 @@ def main():
     writer = SummaryWriter(str(log_dir), purge_step=start_epoch + 1 if checkpoint and not new_experiment else None)
     print(f"Device: {device}\nLogs: {log_dir}\nCheckpoints: {checkpoint_dir}", flush=True)
     if new_experiment:
+        parent_info = ("weights only; optimizer reset" if args.experiment_c else
+                       f"parent best validation: {config['parent_best_acc']:.2%}")
         print(f"Experiment {experiment_name}: epochs {start_epoch + 1}–{config['epochs']}, "
               f"LR {config['lr']:.6g} -> {config['min_lr']:.6g}; "
               f"label_smoothing: {config['label_smoothing']}; "
-              f"parent best validation: {config['parent_best_acc']:.2%}", flush=True)
+              f"MixUp alpha: {config.get('mixup_alpha', 0.0)}; {parent_info}", flush=True)
     try:
         writer.add_text("Experiment/config", "```json\n" + json.dumps(config, ensure_ascii=False, indent=2) + "\n```", start_epoch)
         writer.add_text("Model/structure", "```text\n" + str(model) + "\n```", start_epoch)
@@ -254,21 +309,24 @@ def main():
         for epoch in range(start_epoch, config["epochs"]):
             started = time.perf_counter()
             epoch_lr = optimizer.param_groups[0]["lr"]
-            train_metrics = run_epoch(model, train_loader, train_criterion, device, optimizer)
+            mixup_options = {"mixup": mixup} if mixup is not None else {}
+            train_metrics = run_epoch(model, train_loader, train_criterion, device, optimizer, **mixup_options)
             # 6. 验证模型：固定预处理，不更新参数。
             val_metrics = run_epoch(model, val_loader, val_criterion, device)
             elapsed = time.perf_counter() - started
             step = epoch + 1
             for phase, metrics in (("train", train_metrics), ("validation", val_metrics)):
                 writer.add_scalar(f"Loss/{phase}", metrics["loss"], step)
-                writer.add_scalar(f"Accuracy/{phase}", metrics["accuracy"], step)
+                accuracy_tag = "MixUpAccuracy/train" if phase == "train" and mixup is not None else f"Accuracy/{phase}"
+                writer.add_scalar(accuracy_tag, metrics["accuracy"], step)
             # 记录这一轮真正使用的学习率，而非下一轮的学习率。
             writer.add_scalar("LearningRate", epoch_lr, step)
             writer.add_scalar("Time/epoch_seconds", elapsed, step)
             writer.flush()
 
+            train_accuracy_name = "MixUp weighted Acc" if mixup is not None else "Acc"
             print(f"Epoch [{step}/{config['epochs']}] "
-                  f"Train Loss: {train_metrics['loss']:.4f} Acc: {train_metrics['accuracy']:.2%} | "
+                  f"Train Loss: {train_metrics['loss']:.4f} {train_accuracy_name}: {train_metrics['accuracy']:.2%} | "
                   f"Val Loss: {val_metrics['loss']:.4f} Acc: {val_metrics['accuracy']:.2%} | "
                   f"LR: {epoch_lr:.6g} | {elapsed:.1f}s", flush=True)
 

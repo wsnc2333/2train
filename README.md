@@ -133,6 +133,39 @@ python script/train.py \
 目录，不覆盖原模型或实验 A。若中断，使用 B 目录中的 `last_checkpoint.pth`
 通过 `--resume` 恢复，不再加 `--experiment-b`，即可继续原调度计划和标签平滑设置。
 
+## 实验 C：从 B 最佳权重开始加入 MixUp
+
+先将新版 `script/train.py` 同步到服务器，再执行：
+
+```bash
+cd ~/2train
+source .venv/bin/activate
+python script/train.py \
+  --experiment-c \
+  --init-weights checkpoints/experiment_b_resnet18_20261206_230854_544674/best_model.pth \
+  --epochs 20
+```
+
+加载自己训练的 B 最佳权重，同目录的 `config.json` 用于继承模型、增强和批次设置。
+重新建立 AdamW（不恢复 B 最后一轮的动量），新增 20 轮，C 的轮次从 1 开始。
+学习率从 0.0001 余弦下降到 0.00001。每个训练 batch 应用 `v2.MixUp(alpha=0.2)`，
+保留 B 的标签平滑 0.1 和其他设置。验证与测试不使用 MixUp，验证损失仍为普通交叉熵。
+
+MixUp 把两张图片及其标签按相同比例混合，标签为 `[batch_size, 11]` 的概率分布。
+交叉熵直接接收软标签；训练指标按预测类别在混合标签中的权重计分，在终端显示
+`MixUp weighted Acc`，在 TensorBoard 记录为 `MixUpAccuracy/train`，不能直接与 A、B
+的普通训练准确率比较。模型选择仍依据普通验证准确率。
+
+结果存入独立的 `checkpoints/experiment_c_resnet18_<时间>/` 和对应日志目录。
+父模型保留，新目录中的最佳模型只比较 C 的新增轮次，效果需与 B 比较。
+中断后使用 C 自己的完整断点恢复，保留 MixUp、优化器、随机状态及调度器进度：
+
+```bash
+python script/train.py --resume checkpoints/experiment_c_resnet18_实际时间/last_checkpoint.pth
+```
+
+恢复时不要再次加 `--experiment-c` 或 `--init-weights`。预测仍使用原有 `test.py`。
+
 ## 验证集分析（课件任务点 5）
 
 在项目根目录运行，替换为本次训练的实际权重路径：
