@@ -1,6 +1,7 @@
 """验证集分析：准确率、混淆矩阵、分类指标、错例及 TensorBoard。"""
 import argparse
 import csv
+import copy
 from datetime import datetime
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ import torch
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from torchvision.io import decode_image
+from torchvision.transforms import v2
 
 if __package__:
     from .model import FoodResNet18
@@ -113,7 +115,21 @@ def write_submission(path, rows):
     temporary.replace(path)
 
 
-def main(split="validation"):
+def prediction_log_probs(model, images, hflip_tta=False):
+    """返回概率的对数；TTA 平均两次 softmax 概率，不平均类别编号或 logits。"""
+    logits = model(images)
+    if not torch.isfinite(logits).all().item():
+        raise RuntimeError("模型输出存在 NaN/Inf，停止生成报告")
+    log_probs = logits.log_softmax(dim=1)
+    if hflip_tta:
+        flipped_logits = model(images.flip(-1))  # [B,C,H,W] 的最后一维为左右方向。
+        if not torch.isfinite(flipped_logits).all().item():
+            raise RuntimeError("翻转预测存在 NaN/Inf，停止生成报告")
+        log_probs = torch.logaddexp(log_probs, flipped_logits.log_softmax(dim=1)) - np.log(2.0)
+    return log_probs
+
+
+def main(split="validation", argv=None):
     if split not in ("validation", "evaluation"):
         raise ValueError("只支持 validation 或 evaluation")
     phase = "Test" if split == "evaluation" else "Validation"
@@ -126,7 +142,11 @@ def main(split="validation"):
     parser.add_argument("--batch-size", type=int, help="默认 ResNet18=32，VGG16=8")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-    args = parser.parse_args()
+    parser.add_argument("--resize-size", type=int,
+                        help="显式推理实验：仅覆盖短边 Resize，保留模型原有 CenterCrop 和标准化")
+    parser.add_argument("--hflip-tta", action="store_true",
+                        help="对实际输入及其水平翻转分别预测，平均两次类别概率")
+    args = parser.parse_args(argv)
     if (args.batch_size is not None and args.batch_size < 1) or args.num_workers < 0:
         parser.error("batch-size 必须大于 0，num-workers 不能小于 0")
     if args.output and (split != "evaluation" or args.output.suffix.lower() != ".csv"):
@@ -159,6 +179,20 @@ def main(split="validation"):
         parser.error("当前验证预处理与训练记录不一致，请恢复该模型训练时的 IMAGE_SIZE / Normalize 等设置")
     if not config.get("val_transform"):
         print("提示：缺少训练时的验证预处理记录，使用当前 construct.py 的 val_transform。", flush=True)
+    baseline_transform = repr(val_transform)
+    if args.resize_size is not None:
+        if (not isinstance(val_transform, v2.Compose) or len(val_transform.transforms) < 2
+                or not isinstance(val_transform.transforms[0], v2.Resize)
+                or not isinstance(val_transform.transforms[1], v2.CenterCrop)):
+            parser.error("--resize-size 要求当前验证预处理以 Resize、CenterCrop 开头")
+        if args.resize_size < max(val_transform.transforms[1].size):
+            parser.error("--resize-size 不得小于中心裁剪尺寸")
+        # 先核对原配置，再显式覆盖实验参数；不修改 construct 的全局变换。
+        val_transform = copy.deepcopy(val_transform)
+        original_resize = val_transform.transforms[0]
+        val_transform.transforms[0] = v2.Resize(args.resize_size,
+            interpolation=original_resize.interpolation, antialias=original_resize.antialias)
+        dataset.transform = val_transform
     try:
         model_name = select_model(state, config, args.model)
     except ValueError as exc:
@@ -181,15 +215,14 @@ def main(split="validation"):
     rows = []
     loss_sum = 0.0
     print(f"Model: {model_name}\nCheckpoint: {checkpoint_path}\nDevice: {device}\n{phase} samples: {len(dataset)}", flush=True)
+    print(f"Resize override: {args.resize_size} | Horizontal-flip TTA: {args.hflip_tta}", flush=True)
     with torch.inference_mode():
         for batch_index, (images, labels) in enumerate(loader, start=1):
             images = images.to(device, non_blocking=True)
             targets = labels.to(device, non_blocking=True)
-            outputs = model(images)
-            if not torch.isfinite(outputs).all().item():
-                raise RuntimeError("模型输出存在 NaN/Inf，停止生成报告")
-            loss_sum += torch.nn.functional.cross_entropy(outputs, targets, reduction="sum").item()
-            confidence, predictions = outputs.softmax(dim=1).max(dim=1)
+            log_probs = prediction_log_probs(model, images, args.hflip_tta)
+            loss_sum += torch.nn.functional.nll_loss(log_probs, targets, reduction="sum").item()
+            confidence, predictions = log_probs.exp().max(dim=1)
             start = len(rows)
             for offset, (label, predicted, score) in enumerate(zip(labels.tolist(), predictions.cpu().tolist(), confidence.cpu().tolist())):
                 matrix[label, predicted] += 1
@@ -213,7 +246,9 @@ def main(split="validation"):
                "loss": loss_sum / len(rows), "accuracy": accuracy,
                "macro_f1": float(f1.mean()), "weighted_f1": float(np.average(f1, weights=support)),
                "class_names": CLASS_NAMES, "per_class": per_class,
-               "val_transform": repr(val_transform), "torch_version": str(torch.__version__),
+               "val_transform": repr(val_transform), "baseline_val_transform": baseline_transform,
+               "resize_size_override": args.resize_size, "hflip_tta": args.hflip_tta,
+               "torch_version": str(torch.__version__),
                "zero_division": 0, "device": str(device)}
     (report_dir / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
     fields = ["filename", "true_label", "predicted_label", "confidence", "correct"]
@@ -255,6 +290,7 @@ def main(split="validation"):
         print(f"{row['class_id']:2d} {row['class_name']:16s} support={row['support']:4d} "
               f"precision={row['precision']:.2%} recall={row['recall']:.2%} F1={row['f1']:.4f}")
     print(f"\nReports: {report_dir}\nTensorBoard: {log_dir}")
+    return {"metrics": metrics, "report_dir": str(report_dir)}
 
 
 if __name__ == "__main__":

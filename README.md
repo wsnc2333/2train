@@ -202,6 +202,35 @@ Windows 上使用同一条 Python 命令（写在一行），不执行 `source`�
 这些图片复现的是确定性的验证输入，不是历史训练中的随机增强。补边预测变正确仅是裁剪影响的线索：
 物体尺度、背景、补边也同时改变，因此不能自动把错例归因于裁剪或判定标签错误。
 
+## 验证集推理设置对照：3 个缩放尺寸 × 水平翻转
+
+同步 `script/analyze.py` 与 `script/sweep_inference.py` 后，在服务器执行：
+
+```bash
+cd ~/2train
+source .venv/bin/activate
+python script/sweep_inference.py \
+  --checkpoint checkpoints/experiment_c_resnet18_20261207_000537_325412/best_model.pth
+```
+
+一次比较短边 Resize 232 / 240 / 256、中心裁剪 224 的单次预测与水平翻转 TTA，
+共六组。TTA 对当前裁剪后的输入及左右翻转分别预测，平均两次 softmax 概率。
+全部使用 validation，不训练、不修改模型和 `construct.py`，不覆盖测试提交。
+先核对原有验证预处理与模型配置一致，再显式覆盖 Resize 实验参数。
+
+终端打印对比表，汇总保存在 `reports/inference_sweep_<模型目录>_<时间>/`
+的 `comparison.csv`、`summary.json`；各组详细分析另存独立报告目录，路径列在汇总中。
+按验证准确率选择，平局优先单次预测，再比较验证损失。
+
+单独验证某个设置可用：
+
+```bash
+python script/analyze.py --checkpoint checkpoints/模型目录/best_model.pth --resize-size 240 --hflip-tta
+```
+
+固定方案后，`script/test.py` 也接受 `--resize-size` 与 `--hflip-tta`，用于最终测试。
+不传新参数时保持原有行为；测试 TTA 的 loss 为平均预测概率的负对数似然。
+
 ## 验证集分析（课件任务点 5）
 
 在项目根目录运行，替换为本次训练的实际权重路径：
