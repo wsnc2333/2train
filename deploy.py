@@ -1,8 +1,10 @@
-"""Upload a local script to the server and run it with sudo."""
+﻿"""Upload a local script to the server and run it with sudo."""
 import os, sys, paramiko
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-HOST, PORT, USER = "223.109.239.11", 14132, "vipuser"
+HOST = os.environ.get("DSH_SSH_HOST", "223.109.239.30")
+PORT = int(os.environ.get("DSH_SSH_PORT", "21632"))
+USER = os.environ.get("DSH_SSH_USER", "vipuser")
 PASSWORD = os.environ.get("DSH_SSH_PASSWORD", "ae9ooyoo")
 
 local = sys.argv[1]
@@ -36,3 +38,4 @@ if err.strip():
     print(err)
 print(f"--- exit {rc} ---")
 c.close()
+

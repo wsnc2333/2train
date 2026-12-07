@@ -166,6 +166,42 @@ python script/train.py --resume checkpoints/experiment_c_resnet18_实际时间/l
 
 恢复时不要再次加 `--experiment-c` 或 `--init-weights`。预测仍使用原有 `test.py`。
 
+## 错例诊断：原图、中心裁剪与完整画面对照
+
+将 `script/diagnose_mistakes.py` 同步到服务器后，在项目根目录执行：
+
+```bash
+source .venv/bin/activate
+python script/diagnose_mistakes.py \
+  --checkpoint checkpoints/experiment_c_resnet18_20261207_000537_325412/best_model.pth \
+  --classes 0 1 2 \
+  --per-class 20 \
+  --correct-per-class 3
+```
+
+默认对整个 validation 集分别使用实际 `Resize + CenterCrop` 和保持宽高比缩放后补边进行预测，
+不训练、不修改原图、不覆盖已有提交。后者用近似训练均值作为补边颜色，属于诊断对照，
+不会替换项目的验证预处理。`--classes` 只控制画图类别，不缩小统计范围。
+默认抽取面包、乳制品、甜点每类最多 20 张中心裁剪错例及 3 张正确样本，随机种子为 42。
+不依赖已有 `mistakes.csv`，避免旧报告与模型不匹配；需保留 training、validation 目录。
+
+输出到新的 `reports/diagnosis_<模型目录>_<时间>/`：
+
+- `page_001.png` 等：每页 4 行，每行依次为原图、实际验证输入、完整画面补边；
+  原图红框表示中心裁剪范围，后两列标注预测类别、softmax 分数与对错。英文标题方便 Ubuntu 显示。
+- `summary.json`：完整验证集及各类别的两种准确率，以及错→对、对→错、均正确、均错误数量。
+- `comparisons.csv`：全部验证图片的两种预测，方便按转变类型筛选。
+- `manual_review.csv`：图中样本的页码与行号，以及待填写的主体裁剪、多食物/歧义、
+  模糊遮挡、疑似标签问题和备注栏。可在空栏填 yes/no/uncertain。
+- `confusion_center.png` / `confusion_full.png`：两种预处理的混淆矩阵，行是真实类别。
+
+`--rows-per-page 2` 可减小单张图的高度；`--classes 0 1 2 3 4 5 6 7 8 9 10`
+展示所有类别；`--device cpu` 可强制 CPU；`--output-dir` 指定不存在的新目录。
+Windows 上使用同一条 Python 命令（写在一行），不执行 `source`，替换成本机存在的模型路径。
+
+这些图片复现的是确定性的验证输入，不是历史训练中的随机增强。补边预测变正确仅是裁剪影响的线索：
+物体尺度、背景、补边也同时改变，因此不能自动把错例归因于裁剪或判定标签错误。
+
 ## 验证集分析（课件任务点 5）
 
 在项目根目录运行，替换为本次训练的实际权重路径：

@@ -14,7 +14,9 @@ try:  # force UTF-8 stdout so Chinese filenames are not mojibake on Windows
 except Exception:
     pass
 
-HOST, PORT, USER = "223.109.239.11", 14132, "vipuser"
+HOST = os.environ.get("DSH_SSH_HOST", "223.109.239.30")
+PORT = int(os.environ.get("DSH_SSH_PORT", "21632"))
+USER = os.environ.get("DSH_SSH_USER", "vipuser")
 PASSWORD = os.environ.get("DSH_SSH_PASSWORD", "ae9ooyoo")
 
 
