@@ -195,12 +195,12 @@ def main():
             config.pop(key, None)
         stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d_%H%M%S_%f")
         config.update({
-            "run_name": f"experiment_c_resnet18_{stamp}",
+            "run_name": f"experiment_d_resnet18_{stamp}",
             "parent_run_name": parent_run_name,
             "parent_checkpoint": str(args.init_weights.resolve()),
             "initialization": "weights_only", "optimizer_reset": True, "start_epoch": 0,
             "lr": 0.0001, "min_lr": 0.00001,
-            "mixup_alpha": 0.2, "label_smoothing": config.get("label_smoothing", 0.1),
+            "mixup_alpha": 0.2, "label_smoothing": 0.05,
             "scheduler": "cosine", "scheduler_end_epoch": target_epoch,
             "scheduler_t_max": target_epoch - 1, "epochs": target_epoch,
         })
